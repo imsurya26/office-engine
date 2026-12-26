@@ -1,7 +1,8 @@
 /**
  * Controlled contentEditable: the DOM is only a view. Every mutation is taken from
  * `beforeinput` (cancelled) and applied to the model through a RichHost; IME
- * composition (Vietnamese Telex/VNI, CJK…) is committed on `compositionend`.
+ * composition (Vietnamese Telex/VNI, CJK…) is committed on `compositionend`. It cannot be cancelled: the input method
+ * writes into the DOM, and is kept to one paragraph element while it does (see `setAside`).
  */
 import {
   collapsed, deleteRange, insertText, marksAt, nextBoundary, normalize, plen, prevBoundary, runAt, runsText, shiftPa, splitRuns, withMarks,
@@ -17,7 +18,7 @@ export interface ReplaceOpts {
   label?: string
   /** rebuild paragraph DOM (after IME composition mutated it) */
   remount?: boolean
-  /** how many characters at the start of the first paragraph and at the end of the last one the edit did not touch */
+  /** how many characters at the start of the first paragraph and at the end of the last one the edit did not touch (below 0: not known) */
   keep?: [head: number, tail: number]
 }
 
@@ -83,6 +84,21 @@ export function ordered(host: RichHost, s: Sel): [Pos, Pos] {
 }
 
 const caret = (p: Pos): Sel => ({ a: p, f: p })
+/** the paragraph element a DOM node is in */
+const paraOf = (n: Node | null | undefined) => (n && (n.nodeType === 1 ? (n as Element) : n.parentElement))?.closest<HTMLElement>('[data-pa]') ?? null
+
+/** what `el` and everything in it hold now; the call returned puts that back, with the same nodes */
+function keepDom(el: Node): () => void {
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT)
+  const kept: [Node, string | null, Node[]][] = []
+  for (let n: Node | null = el; n; n = walker.nextNode()) kept.push([n, n.nodeValue, Array.from(n.childNodes)])
+  return () => {
+    for (const [n, text, children] of kept) {
+      if (text !== null && n.nodeValue !== text) n.nodeValue = text
+      if (n.childNodes.length !== children.length || children.some((c, i) => n.childNodes[i] !== c)) (n as Element).replaceChildren(...children)
+    }
+  }
+}
 const sameSel = (a: Sel, b: Sel) => a.a.pa === b.a.pa && a.a.o === b.a.o && a.f.pa === b.f.pa && a.f.o === b.f.o
 
 // ---------------------------------------------------------------- model operations
@@ -93,6 +109,8 @@ interface Plan<P extends RichPara> {
   at: Pos
   /** the deletion is already applied (block-level, see RichHost.deleteAcross) */
   applied?: boolean
+  /** see `ReplaceOpts.keep` */
+  keep?: [head: number, tail: number]
 }
 
 /** Removes the selected content (in memory); null when the selection spans containers. */
@@ -101,7 +119,7 @@ function planDelete<P extends RichPara>(host: RichHost<P>, sel: Sel): Plan<P> | 
   if (s.pa === e.pa) {
     const p = host.para(s.pa)
     if (!p) return null
-    return { pas: [s.pa], paras: [host.withRuns(p, deleteRange(p.runs, s.o, e.o))], at: s }
+    return { pas: [s.pa], paras: [host.withRuns(p, deleteRange(p.runs, s.o, e.o))], at: s, keep: [s.o, plen(p.runs) - e.o] }
   }
   const list = host.span(s.pa, e.pa)
   if (!list) {
@@ -112,13 +130,13 @@ function planDelete<P extends RichPara>(host: RichHost<P>, sel: Sel): Plan<P> | 
   const first = host.para(list[0])!
   const last = host.para(list[list.length - 1])!
   const runs = normalize([...splitRuns(first.runs, s.o)[0], ...splitRuns(last.runs, e.o)[1]])
-  return { pas: list, paras: [host.join(first, last, runs)], at: s }
+  return { pas: list, paras: [host.join(first, last, runs)], at: s, keep: [s.o, plen(last.runs) - e.o] }
 }
 
 export function opDelete(host: RichHost, sel: Sel, opts?: ReplaceOpts) {
   const plan = planDelete(host, sel)
   if (!plan || plan.applied) return
-  host.replace(plan.pas, plan.paras, caret(plan.at), opts)
+  host.replace(plan.pas, plan.paras, caret(plan.at), { keep: plan.keep, ...opts })
 }
 
 function planAt(host: RichHost, sel: Sel): Plan<RichPara> | null {
@@ -203,7 +221,7 @@ export function opEnter(host: RichHost, sel: Sel) {
   }
   const [l, r] = splitRuns(p.runs, plan.at.o)
   const [a, b] = host.split(p, l, r, plan.at.o >= plen(p.runs))
-  host.replace(plan.pas, [a, b], caret({ pa: shiftPa(plan.at.pa, 1), o: 0 }), { label: 'enter' })
+  host.replace(plan.pas, [a, b], caret({ pa: shiftPa(plan.at.pa, 1), o: 0 }), { label: 'enter', keep: [plan.at.o, plen(r)] })
 }
 
 export function opBackspace(host: RichHost, sel: Sel, word = false) {
@@ -218,7 +236,7 @@ export function opBackspace(host: RichHost, sel: Sel, word = false) {
       const m = /(\S+\s*|\s+)$/.exec(text.slice(0, o))
       if (m) from = o - m[0].length
     }
-    host.replace([pa], [host.withRuns(p, deleteRange(p.runs, from, o))], caret({ pa, o: from }), { label: 'delete' })
+    host.replace([pa], [host.withRuns(p, deleteRange(p.runs, from, o))], caret({ pa, o: from }), { label: 'delete', keep: [from, plen(p.runs) - o] })
     return
   }
   if (host.backspaceAtStart?.(pa, p)) return
@@ -226,7 +244,7 @@ export function opBackspace(host: RichHost, sel: Sel, word = false) {
   const pp = prev ? host.para(prev) : undefined
   if (!prev || !pp) return
   const merged = host.join(pp, p, normalize([...pp.runs, ...p.runs]))
-  host.replace([prev, pa], [merged], caret({ pa: prev, o: plen(pp.runs) }), { label: 'merge' })
+  host.replace([prev, pa], [merged], caret({ pa: prev, o: plen(pp.runs) }), { label: 'merge', keep: [plen(pp.runs), plen(p.runs)] })
 }
 
 export function opDeleteForward(host: RichHost, sel: Sel, word = false) {
@@ -242,14 +260,14 @@ export function opDeleteForward(host: RichHost, sel: Sel, word = false) {
       const m = /^(\s*\S+|\s+)/.exec(text.slice(o))
       if (m) to = o + m[0].length
     }
-    host.replace([pa], [host.withRuns(p, deleteRange(p.runs, o, to))], caret({ pa, o }), { label: 'delete' })
+    host.replace([pa], [host.withRuns(p, deleteRange(p.runs, o, to))], caret({ pa, o }), { label: 'delete', keep: [o, len - to] })
     return
   }
   const next = host.next(pa)
   const np = next ? host.para(next) : undefined
   if (!next || !np) return
   const merged = host.join(p, np, normalize([...p.runs, ...np.runs]))
-  host.replace([pa, next], [merged], caret({ pa, o }), { label: 'merge' })
+  host.replace([pa, next], [merged], caret({ pa, o }), { label: 'merge', keep: [len, plen(np.runs)] })
 }
 
 // ---------------------------------------------------------------- DOM mapping
@@ -486,6 +504,8 @@ export function focusWithSelection(element: HTMLElement) {
 export class RichInput {
   root: HTMLElement | null = null
   private composing: Sel | null = null
+  /** the composition was kept away from a DOM selection: takes its text out of the DOM, selects again what was */
+  private putBack: (() => void) | null = null
   private justComposed = ''
   private raf = 0
   private last: Sel | null = null
@@ -865,12 +885,70 @@ export class RichInput {
   }
 
   private onCompStart = () => {
-    this.composing = this.live()
+    const sel = this.live()
+    this.composing = sel
+    this.putBack = this.setAside(sel)
+  }
+
+  /**
+   * An input method replaces the DOM selection by deleting it. Across paragraphs that takes out or moves elements React
+   * put there, and the next render throws; where the model refuses the edit (from one table cell to another), it leaves
+   * the page showing what the document does not hold. So before the input method writes (`compositionstart` cannot be
+   * cancelled, but the browser reads the selection after it) the DOM selection is collapsed into one paragraph, and the
+   * model keeps its own: the composed text goes over that at the end, exactly as a typed character does (one undo step,
+   * tracked changes, what is refused).
+   *
+   * Decided by the DOM selection alone, which is what the browser deletes: the model's can be another (an end in a page
+   * margin is no position of the model; a selection not followed yet). Only a range within one paragraph element is
+   * left to the browser, so that the old text goes at once there. Null: nothing was done.
+   */
+  private setAside(sel: Sel | null): (() => void) | null {
+    const root = this.root
+    const points = root && selPoints(root)
+    if (!root || !points) return null
+    const { anchorNode: a, anchorOffset: ao, focusNode: f, focusOffset: fo } = points
+    if (!a || !f || (a === f && ao === fo) || !(root.contains(a) || root.contains(f))) return null
+    const from = paraOf(a)
+    if (from && from === paraOf(f)) return null
+    const range = document.createRange()
+    range.setStart(a, ao)
+    range.setEnd(f, fo)
+    // (selected backwards: setting an end before the start collapses the range there)
+    if (range.collapsed) range.setEnd(a, ao)
+    /** the paragraph the DOM selection is a caret in, when it is one the input method can write in */
+    const caretIn = () => {
+      const now = selPoints(root)
+      const el = now && now.anchorNode === now.focusNode && now.anchorOffset === now.focusOffset ? paraOf(now.anchorNode) : null
+      return el && root.contains(el) && el.isContentEditable ? el : null
+    }
+    const held = this.override
+    // where the model's selection starts, so that the composed text shows where it goes
+    if (sel) this.restore(caret(ordered(this.host, sel)[0]), false)
+    let at = caretIn()
+    if (!at) {
+      // that place is not drawn, or takes no text: the first paragraph the DOM range reaches
+      const el = Array.from(root.querySelectorAll<HTMLElement>('[data-pa]')).find((p) => p.isContentEditable && range.intersectsNode(p))
+      const inside = !!el && el.contains(range.startContainer)
+      if (el) getSel(root)?.collapse(inside ? range.startContainer : el, inside ? range.startOffset : 0)
+      at = caretIn()
+    }
+    // none: the range is taken away, so that at least nothing is deleted across paragraphs (the browser may still give
+    // the composition a caret of its own)
+    if (!at) getSel(root)?.removeAllRanges()
+    const undom = at && keepDom(at)
+    return () => {
+      undom?.()
+      this.override = held
+      // (also what the edit goes by as the selection before it, which an undo selects again)
+      if (sel) this.restore(sel, 'preserve')
+    }
   }
 
   private onCompEnd = (e: CompositionEvent) => {
     const sel = this.composing
     this.composing = null
+    this.putBack?.()
+    this.putBack = null
     if (!sel) return
     this.justComposed = e.data ?? ''
     // always rebuild the paragraph: the IME mutated its DOM

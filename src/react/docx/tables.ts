@@ -28,7 +28,7 @@ export function gridOf(t: Table): { cells: GridCell[]; nCols: number; at: (ri: n
 export type NewPara = (template: TableCell) => Paragraph
 
 function blankCell(tpl: TableCell, mk: NewPara, colSpan = 1): TableCell {
-  return { ...tpl, blocks: [mk(tpl)], colSpan, rowSpan: 1 }
+  return { ...tpl, blocks: [mk(tpl)], colSpan, rowSpan: 1, made: true }
 }
 
 function scaleCols(cols: number[], total: number): number[] {
@@ -132,11 +132,11 @@ export function deleteCol(t: Table, g: number): Table | null {
   return { ...t, rows: left, cols: total && cols.length ? scaleCols(cols, total) : cols }
 }
 
-/** whether two top-level blocks are the same one: a paragraph by its id, a table by its id or its body item */
+/** whether two top-level blocks are the same one: a paragraph by its id, a table by its id or its body item, a section break by the paragraph of the file that has it */
 export function sameBlock(a: Block, b: Block): boolean {
   if (a.t === 'p') return b.t === 'p' && a.pid !== undefined && a.pid === b.pid
   if (a.t === 'tbl') return b.t === 'tbl' && ((a.tid !== undefined && a.tid === b.tid) || (a.item !== undefined && a.item === b.item))
-  return false
+  return b.t === 'sect' && a.from !== undefined && a.from === b.from
 }
 
 /**
@@ -287,7 +287,7 @@ export function unmergeCell(t: Table, ri: number, ci: number, mk: NewPara): Tabl
   const { colSpan, rowSpan } = gc.cell
   const rows = t.rows.map((r) => ({ ...r, cells: [...r.cells] }))
   // the new cells look like the merged one (its properties as template, its changes marked to be written)
-  const blank = (): TableCell => ({ ...gc.cell, blocks: [mk(gc.cell)], colSpan: 1, rowSpan: 1 })
+  const blank = (): TableCell => ({ ...gc.cell, blocks: [mk(gc.cell)], colSpan: 1, rowSpan: 1, made: true })
   rows[ri].cells.splice(ci, 1, { ...gc.cell, colSpan: 1, rowSpan: 1 }, ...Array.from({ length: colSpan - 1 }, blank))
   for (let r = ri + 1; r < ri + rowSpan && r < rows.length; r++) {
     const at = cells.filter((c) => c.ri === r && c.g < gc.g).length

@@ -99,6 +99,13 @@ export interface DocViewerProps {
   fileMenu?: boolean
   /** File → New / Open: replace the document with a blank one or a local file (Office, Pages, Keynote, Numbers, Visio, e-mail, CSV, text, Markdown, HTML). Default true. */
   allowOpen?: boolean
+  /**
+   * OpenDocument files are saved in their own format: what was edited is written into the file, the rest of it stays
+   * as it is. Text documents (.odt) for now; .ods, .odp, .ott and .fodt files are saved as Office files, as all of
+   * them are without it. Read when a document is opened; without effect with `collab` (a room edits the Office file).
+   * Default false.
+   */
+  nativeOdf?: boolean
   /** Extra File menu entries (Share, Version history…), shown before Close. */
   fileMenuItems?: FileMenuItem[]
   /** File → Rename: called with the new name (extension included). Rename is shown when `fileMenu` is on. */
@@ -276,7 +283,7 @@ function Viewer(props: DocViewerProps) {
   )
   /** an error as the user reads it: a protected file's in the viewer's language (`onError` gets the error itself) */
   const errorText = (e: Error) => (e instanceof PasswordError ? (e.code === 'wrong-password' ? t.password.wrong : t.password.needed) : e.message)
-  const { client, error, loading, progress } = useDocument(opened ? opened.src : src, { name: loadName, headers, credentials, worker, language: opened ? undefined : props.language, mail: mailTexts, password: opened?.password }, !!opened?.live, askPassword)
+  const { client, error, loading, progress } = useDocument(opened ? opened.src : src, { name: loadName, headers, credentials, worker, language: opened ? undefined : props.language, mail: mailTexts, password: opened?.password, nativeOdf: props.nativeOdf && !props.collab }, !!opened?.live, askPassword)
   // The host's font files measure and draw the engine's own pages too (paper, PDF). A host that names none may have
   // set fonts on the client itself: they are left as they are.
   const fontsIn = useRef<DocumentClient | null>(null)
@@ -299,6 +306,8 @@ function Viewer(props: DocViewerProps) {
   const docName = renamed ?? loadName
   // a PDF file: shown as it is, view only (nothing in it is edited, commented on or shared live)
   const isPdf = client?.kind === 'pdf'
+  // an OpenDocument text file that is saved as one (a room joined with it open reports that it cannot be shared)
+  const nativeOdt = client?.info?.ext === 'odt'
   // a mail message, view only as well: the document it is shown as is not shared live (a peer's edits would change it)
   const collab = useCollab(client, isPdf || client?.info?.mail ? undefined : props.collab)
   const srcFormat = client?.info?.imported
@@ -650,7 +659,7 @@ function Viewer(props: DocViewerProps) {
       here = e.composedPath().includes(root)
     }
     const key = (e: KeyboardEvent) => {
-      if (!here || e.defaultPrevented || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'f') return
+      if (!here || e.defaultPrevented || !cmd(e) || e.altKey || e.shiftKey || keyOf(e) !== 'f') return
       if ((e.target !== doc.body && e.target !== doc.documentElement) || !find.current) return
       e.preventDefault()
       find.current()
@@ -747,7 +756,7 @@ function Viewer(props: DocViewerProps) {
             trial.current?.abort()
             const { signal } = (trial.current = new AbortController())
             try {
-              const { client, password } = await openAsking(doc.src, { name: doc.name, worker, signal }, askPassword)
+              const { client, password } = await openAsking(doc.src, { name: doc.name, worker, nativeOdf: props.nativeOdf, signal }, askPassword)
               client.destroy()
               if (!signal.aborted) showUnlessEdited({ ...doc, password })
             } catch (e) {
@@ -758,6 +767,12 @@ function Viewer(props: DocViewerProps) {
       }),
     save,
     downloadOriginal: () => saveFile(true),
+    office: nativeOdt
+      ? async () => {
+          await fileOps.current?.flush?.()
+          download(await client!.call('save', 'docx'), `${baseName}.docx`)
+        }
+      : undefined,
     picture: isPicture
       ? {
           label: t.file.picture,
@@ -1040,13 +1055,15 @@ function Viewer(props: DocViewerProps) {
               t.details.type,
               client.info?.from
                 ? t.details.viewOnly(t.from[client.info.from])
-                : client.info?.converted
+                : client.info?.converted && !nativeOdt
                   ? t.details.openedAs(t.converted[client.info.converted], t.kind[client.kind])
                   : isCode
                     ? codeLanguage ? `${t.imported.code} (${codeLanguage})` : t.imported.code
                     : client.info?.imported
                       ? t.details.openedAs(t.imported[client.info.imported], t.kind[client.kind])
-                      : t.kind[client.kind],
+                      : nativeOdt
+                        ? t.converted.odt
+                        : t.kind[client.kind],
             ],
             ...(client.size > 0 ? [[t.details.fileSize, fmtBytes(client.size)] as [string, string]] : []),
             ...(client.info?.encrypted ? [[t.password.detail, t.password.detailValue] as [string, string]] : []),

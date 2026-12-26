@@ -12,7 +12,7 @@ export function inlineSpec(x: Inline): SpecRun {
     case 'text':
       return { text: x.text, src: x.src, set: x.d && Object.keys(x.d).length ? x.d : undefined, lk: x.lk, cm: x.cm?.length ? x.cm : undefined, ...(x.tc ? { tc: x.tc } : {}) }
     case 'field':
-      return { obj: 'field', kind: x.kind, ...(x.instr ? { instr: x.instr } : {}) }
+      return { obj: 'field', kind: x.kind, ...(x.instr ? { instr: x.instr } : {}), ...(x.src ? { src: x.src } : {}) }
     case 'img':
       if (x.src) return { obj: 'copy', src: x.src, size: x.resized ? [x.w, x.h] : undefined, alt: x.altSet ? (x.alt ?? '') : undefined, rid: x.repl ? x.rid : undefined, cm: x.cm?.length ? x.cm : undefined, ...(x.tc ? { tc: x.tc } : {}) }
       return x.rid ? { obj: 'image', rid: x.rid, w: x.w, h: x.h, alt: x.alt, cm: x.cm?.length ? x.cm : undefined } : { text: '' }
@@ -25,10 +25,21 @@ export function inlineSpec(x: Inline): SpecRun {
   }
 }
 
-/** Write-back spec for a paragraph (all page-break parts sharing one pid). */
 /** the w:id a tracked change the editor made is written with until the save numbers it (see `numberChanges`) */
 export const TRACK_SLOT = 'tc:'
 
+/**
+ * The section break the paragraph that ends at `blocks[i]` is written with (`ParaSpec.keepSect`): the one shown after it,
+ * whichever paragraph of the file has it. (One an older client sent does not say: the paragraph's own.) Over a table:
+ * a file has no break right after one, but collaborators' edits made at once can leave that; it is not lost.
+ */
+export function sectAfter(blocks: Block[], i: number): number | boolean {
+  let after = blocks[++i]
+  while (after?.t === 'tbl') after = blocks[++i]
+  return after?.t === 'sect' && (after.from ?? true)
+}
+
+/** Write-back spec for a paragraph (all page-break parts sharing one pid). */
 export function paraSpec(parts: Paragraph[]): ParaSpec {
   const p0 = parts[0]
   return {
@@ -36,7 +47,6 @@ export function paraSpec(parts: Paragraph[]): ParaSpec {
     from: p0.from ?? p0.pid!,
     orig: p0.orig,
     pd: p0.pd,
-    keepSect: p0.keepSect,
     pristine: !parts.some((p) => p.edited) && (p0.from === undefined || p0.from === p0.pid),
     parts: parts.map((p) => p.runs.map(inlineSpec)),
   }
@@ -61,7 +71,7 @@ function cellContent(blocks: Block[]): Pick<CellSpec, 'paras' | 'tables'> {
       parts.push(next)
       i++
     }
-    paras.push(paraSpec(parts))
+    paras.push({ ...paraSpec(parts), keepSect: sectAfter(blocks, i) })
   }
   return tables.length ? { paras, tables } : { paras }
 }
@@ -89,6 +99,7 @@ export function tableSpec(t: Table): TableSpec {
         shd: c.set?.shd ? (c.shd ?? 'none') : undefined,
         borders: c.set?.borders ? c.borders : undefined,
         vAlign: c.set?.vAlign ? (c.vAlign ?? 'top') : undefined,
+        ...(c.made ? { made: true } : {}),
         ...cellContent(c.blocks),
       })),
     })),

@@ -205,15 +205,57 @@ describe('collab docx: typing under a change of blocks', () => {
     const body = para('One') + '<w:p><w:r><w:t>Mi</w:t></w:r><w:r><w:br w:type="page"/></w:r><w:r><w:t>dd</w:t></w:r></w:p>' + table([['a']]) + para('Two') + para('End')
     for (const first of ['Ann', 'Bob'] as const)
       for (const part of [1, 2]) await race(body, first, remove(at(0, 1, 4, 1)), keys(part, 1, 'XYZ'), (_a, _b, check) => check('OXYZwo End'))
+    // (#489: Enter in it, and more)
+    for (const first of ['Ann', 'Bob'] as const)
+      for (const part of [1, 2]) {
+        await race(body, first, remove(at(0, 1, 4, 1)), all(enter(part, 1), type(part + 1, 0, 'Z')), (_a, _b, check) => check('O Zwo End'))
+        await race(body, first, remove(at(0, 1, 4, 1)), all(enter(4, 2), enter(0, 1)), (_a, _b, check) => check('O w o End'))
+      }
   }, 30_000)
 
   test('Enter in a paragraph that goes, and typing after it', async () => {
-    await race(MORE, 'Ann', remove(at(0, 1, 4, 1)), all(enter(1, 1), type(2, 0, 'X')), (_a, _b, check) => check('Owo Xid End'))
-    const bob = all(type(3, 1, 'X'), enter(3, 2), type(4, 0, 'Y'))
-    await race(MORE, 'Ann', remove(at(0, 1, 4, 1)), bob, (_a, _b, check) => check('OXwo Ynd End'))
-    // (the deletion ends at a paragraph it did not find there, as before)
-    await race(MORE, 'Bob', remove(at(0, 1, 4, 1)), bob, (_a, _b, check) => check('OXwo Ynd Two End'))
+    for (const first of ['Ann', 'Bob'] as const) {
+      await race(MORE, first, remove(at(0, 1, 4, 1)), all(enter(1, 1), type(2, 0, 'X')), (_a, _b, check) => check('O Xwo End'))
+      await race(MORE, first, remove(at(0, 1, 4, 1)), all(type(3, 1, 'X'), enter(3, 2), type(4, 0, 'Y')), (_a, _b, check) => check('OX Ywo End'))
+    }
   }, 30_000)
+
+  // (#489)
+  const lines = (p: number, o: number, ...ls: string[]): Act => (c) => opInsertRuns(c.ed, at(p, o), ls.map((t) => [{ t: 'text', text: t, s: {} }] as RRun[]))
+  const back = (pa: number): Act => (c) => opBackspace(c.ed, at(pa, 0))
+  const ENTER: [string, Act, Act, string][] = [
+    ['before it in the first', remove(at(0, 2, 2, 1)), enter(0, 1), 'O nwo End'],
+    ['in what goes of the first', remove(at(0, 1, 2, 1)), enter(0, 2), 'O wo End'],
+    ['in what goes of the last', remove(at(0, 1, 2, 2)), enter(2, 1), 'O o End'],
+    ['after it in the last', remove(at(0, 1, 2, 1)), enter(2, 2), 'Ow o End'],
+    ['twice, typed in each paragraph', remove(at(0, 1, 2, 1)), all(enter(2, 2), type(3, 0, 'X'), enter(3, 2), type(4, 0, 'Y'), type(2, 0, 'Z')), 'OZw Xo Y End'],
+    ['in both paragraphs', remove(at(0, 2, 2, 1)), all(enter(2, 2), enter(0, 1)), 'O nw o End'],
+    ['and all it was in goes', remove(at(0, 0, 2, 3)), all(enter(0, 1), type(1, 0, 'X')), ' X End'],
+    ['instead: lines pasted in what goes', remove(at(0, 1, 2, 1)), lines(0, 2, 'X', 'Y', 'Z'), 'OX Y Zwo End'],
+    ['instead: lines pasted after it', remove(at(0, 1, 2, 1)), lines(2, 2, 'X', 'Y'), 'OwX Yo End'],
+    ['taken back, at the end of the first', remove(at(0, 1, 2, 1)), all(enter(0, 3), back(1)), 'Owo End'],
+    ['taken back, in the last', remove(at(0, 1, 2, 1)), all(enter(2, 2), back(3)), 'Owo End'],
+    ['twice, the first taken back', remove(at(0, 1, 2, 1)), all(enter(2, 2), enter(3, 1), back(3)), 'Owo  End'],
+    ['and a table pasted there, not deleted', paste(2, 1), enter(2, 2), 'One [a|b;c|d] T [t] w o End'],
+  ]
+  for (const [name, ann, bob, want] of ENTER)
+    test(`deleted across the table, Enter ${name}`, async () => {
+      for (const first of ['Ann', 'Bob'] as const) await race(BODY, first, ann, bob, (_a, _b, check) => check(want))
+    }, 30_000)
+
+  test('Enter at any place of a deletion across the table, in either order: nothing is there twice, nothing deleted is back', async () => {
+    const [head, tail] = ['One', 'Two']
+    const paras = [0, 2].flatMap((p) => [0, 1, 2, 3].map((o) => [p, o]))
+    for (const [p, o] of paras)
+      for (const [x, y] of [[0, 1], [1, 2], [2, 0], [3, 3]])
+        for (const first of ['Ann', 'Bob'] as const) {
+          const cut = p ? x + Math.max(0, o - y) : Math.min(o, x)
+          const text = head.slice(0, x) + tail.slice(y)
+          await race(BODY, first, remove(at(0, x, 2, y)), enter(p, o), async (a, b) => {
+            for (const c of [a, b]) expect(said(c.st.blocks)).toEqual([text.slice(0, cut), text.slice(cut), 'End'])
+          })
+        }
+  }, 60_000)
 
   test('a look given to text that goes puts none of it back', async () => {
     const [b, none] = [(pa: number, o: number, p: number) => bold(at(pa, o, pa, p)), '']
@@ -341,8 +383,8 @@ describe('collab docx: typing under a change of blocks', () => {
   }, 30_000)
 
   test('Enter in the paragraph, sequenced after the paste or the deletion: no text is there twice, none is lost', async () => {
-    await race(BODY, 'Ann', paste(2, 1), all(enter(2, 2), type(3, 0, 'X')), (_a, _b, check) => check('One [a|b;c|d] T X [t] wo End'))
-    await race(BODY, 'Ann', remove(at(0, 1, 2, 1)), all(enter(0, 3), type(1, 0, 'X')), (_a, _b, check) => check('Owo X End'))
+    await race(BODY, 'Ann', paste(2, 1), all(enter(2, 2), type(3, 0, 'X')), (_a, _b, check) => check('One [a|b;c|d] T [t] w Xo End'))
+    await race(BODY, 'Ann', remove(at(0, 1, 2, 1)), all(enter(0, 3), type(1, 0, 'X')), (_a, _b, check) => check('O Xwo End'))
   }, 30_000)
 
   test('Enter in the paragraph, sequenced before the paste or the deletion: no text is there twice, none is lost', async () => {
