@@ -349,7 +349,20 @@ const REF_LINK = /(!?)\[((?:[^[\]\\]|\\.)*)\](?:\[((?:[^[\]\\]|\\.)*)\])?/g
 
 function inline(src: string, ctx: Ctx): string {
   const slots: string[] = []
-  const hold = (html: string) => `\u0000${slots.push(html) - 1}\u0001`
+  /** what each held part reads as, without its markup */
+  const reads: string[] = []
+  const hold = (html: string, text: string) => {
+    reads.push(text)
+    return `\u0000${slots.push(html) - 1}\u0001`
+  }
+  /**
+   * Text for an attribute (`alt`, `title`): held parts as what they read as, never as their markup, whose quotes would
+   * end the attribute. Escaped once, last.
+   */
+  const attr = (t: string) => {
+    for (let k = 0; k < 4 && t.includes('\u0000'); k++) t = t.replace(/\u0000(\d+)\u0001/g, (_, n: string) => reads[Number(n)] ?? '')
+    return esc(t.replace(/[\u0000\u0001]/g, ''))
+  }
   const unwrap = (u: string) => u.replace(/^<|>$/g, '')
   /**
    * An address as it is meant, its held parts (escaped punctuation: "javascript\:") put back: what is checked is what
@@ -360,15 +373,15 @@ function inline(src: string, ctx: Ctx): string {
     // (a part that cannot be put back is no address)
     return u.includes('\u0000') ? '\u0000' : u.replace(PUNCT, '$1')
   }
-  const link = (href: string, html: string, title?: string) => {
+  const link = (href: string, html: string, text: string, title?: string) => {
     const h = safeHref(literal(href))
     // `html` is markup already: held whole so it is not escaped again
-    return hold(h ? `<a href="${esc(h)}"${title ? ` title="${esc(title)}"` : ''}>${html}</a>` : html)
+    return hold(h ? `<a href="${esc(h)}"${title ? ` title="${attr(title)}"` : ''}>${html}</a>` : html, text)
   }
   const image = (src: string, alt: string, title?: string) => {
     const s = safeSrc(literal(src))
-    const a = esc(alt.replace(PUNCT, '$1').replace(/[*_~`]/g, ''))
-    return hold(s ? `<img src="${esc(s)}" alt="${a}"${title ? ` title="${esc(title)}"` : ''}>` : a)
+    const text = alt.replace(PUNCT, '$1').replace(/[*_~`]/g, '')
+    return hold(s ? `<img src="${esc(s)}" alt="${attr(text)}"${title ? ` title="${attr(title)}"` : ''}>` : esc(text), text)
   }
   let s = src.replace(/[\u0000\u0001]/g, '�')
   // TeX math first: between its $ / $$ is TeX, not Markdown (code spans are skipped there, escaped dollars too)
@@ -378,7 +391,7 @@ function inline(src: string, ctx: Ctx): string {
       let t = ''
       let at = 0
       for (const m of spans) {
-        t += s.slice(at, m.start) + hold(texMathml(m.tex, m.delim === '$$'))
+        t += s.slice(at, m.start) + hold(texMathml(m.tex, m.delim === '$$'), m.delim + m.tex + m.delim)
         at = m.end
       }
       s = t + s.slice(at)
@@ -387,21 +400,22 @@ function inline(src: string, ctx: Ctx): string {
   // code spans first: nothing inside them is markup
   s = codeSpans(s, (c) => {
     const t = c.replace(/\n/g, ' ')
-    return hold(`<code>${esc(/^ .* $/.test(t) && t.trim() ? t.slice(1, -1) : t)}</code>`)
+    const code = /^ .* $/.test(t) && t.trim() ? t.slice(1, -1) : t
+    return hold(`<code>${esc(code)}</code>`, code)
   })
-  s = s.replace(/\\\n/g, () => hold('<br>\n'))
-  s = s.replace(PUNCT, (_, c: string) => hold(esc(c)))
-  s = s.replace(/<((?:https?|ftp):\/\/[^\s<>]+|mailto:[^\s<>]+)>/gi, (_, u: string) => link(u, esc(u)))
-  s = s.replace(/<([\w.+-]+@[\w-]+(?:\.[\w-]+)+)>/g, (_, e: string) => link('mailto:' + e, esc(e)))
+  s = s.replace(/\\\n/g, () => hold('<br>\n', ' '))
+  s = s.replace(PUNCT, (_, c: string) => hold(esc(c), c))
+  s = s.replace(/<((?:https?|ftp):\/\/[^\s<>]+|mailto:[^\s<>]+)>/gi, (_, u: string) => link(u, esc(u), u))
+  s = s.replace(/<([\w.+-]+@[\w-]+(?:\.[\w-]+)+)>/g, (_, e: string) => link('mailto:' + e, esc(e), e))
   s = links(s, '![', (alt, u, title) => image(unwrap(u), alt, title))
-  s = links(s, '[', (text, u, title) => link(unwrap(u), emphasis(text), title))
+  s = links(s, '[', (text, u, title) => link(unwrap(u), emphasis(text), text, title))
   s = s.replace(REF_LINK, (m, bang: string, text: string, ref?: string) => {
     const def = ctx.refs.get(label(ref || text))
     if (!def) return m
-    return bang ? image(def.href, text, def.title) : link(def.href, emphasis(text), def.title)
+    return bang ? image(def.href, text, def.title) : link(def.href, emphasis(text), text, def.title)
   })
   // bare web addresses
-  s = s.replace(/(^|[\s(*_~])((?:https?:\/\/|www\.)[^\s<\u0000]*[^\s<\u0000.,:;"')\]!?*_~])/g, (_, pre: string, u: string) => pre + link(u.startsWith('www.') ? 'http://' + u : u, esc(u)))
+  s = s.replace(/(^|[\s(*_~])((?:https?:\/\/|www\.)[^\s<\u0000]*[^\s<\u0000.,:;"')\]!?*_~])/g, (_, pre: string, u: string) => pre + link(u.startsWith('www.') ? 'http://' + u : u, esc(u), u))
   s = emphasis(s)
   // put the held parts back (they may hold others)
   for (let k = 0; k < 4 && s.includes('\u0000'); k++) s = s.replace(/\u0000(\d+)\u0001/g, (_, n: string) => slots[Number(n)])

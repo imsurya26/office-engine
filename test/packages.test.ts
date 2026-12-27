@@ -100,6 +100,23 @@ describe('@p10node/markdown', () => {
     expect(html).toContain('<p>x y z w')
   })
 
+  test('safe: a link, code or math in the text of a picture or in a title is its text there, not markup that ends the attribute', async () => {
+    const attrs = async (src: string) => {
+      const found: string[] = []
+      await new HTMLRewriter().on('*', { element: (e) => void found.push(`${e.tagName}: ${[...e.attributes].map(([k, v]) => `${k}=${v}`).join(' | ')}`) }).transform(new Response(md(src))).text()
+      return found
+    }
+    const at = '<http://a/onerror=alert(1)//>'
+    expect(await attrs(`![${at}](x)`)).toEqual(['p: ', 'img: src=x | alt=http://a/onerror=alert(1)//'])
+    expect(await attrs(`[a](x "${at}")`)).toEqual(['p: ', 'a: href=x | title=http://a/onerror=alert(1)//'])
+    expect(await attrs(`![a](x "${at}")`)).toEqual(['p: ', 'img: src=x | alt=a | title=http://a/onerror=alert(1)//'])
+    // (the title of a definition is taken as it is written)
+    expect(await attrs(`[a][r] ![b][r]\n\n[r]: x "${at}"`)).toEqual(['p: ', 'a: href=x | title=&lt;http://a/onerror=alert(1)//&gt;', 'img: src=x | alt=b | title=&lt;http://a/onerror=alert(1)//&gt;'])
+    expect(await attrs('![`" onerror=alert(1) x="` $a"$](x)')).toEqual(['p: ', 'img: src=x | alt=&quot; onerror=alert(1) x=&quot; $a&quot;$'])
+    // a held part named in the text itself is no held part
+    expect(await attrs('`" onerror=1 "` [a](x "\u00000\u0001")')).toHaveLength(3)
+  })
+
   test('safe: a scheme hidden by escaped punctuation is still a script link', () => {
     const html = md(String.raw`[a](javascript\:alert(1)) [b](JaVaScRiPt\:alert(1)) ![d](javascript\:alert(1)) [e](https\://example.org/a\_b)`)
     expect(html).not.toMatch(/javascript:/i)
